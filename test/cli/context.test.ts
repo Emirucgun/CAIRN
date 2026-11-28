@@ -190,6 +190,27 @@ describe("cairn context", () => {
     expect(text.out).toContain("Also changed:\n\n- modified: f40.ts");
   });
 
+  it("runs the same number of git processes for 4 changed files as for 40", async () => {
+    // A git process costs ~100 ms on Windows; one or two per changed file
+    // once made this command take over 20 s there.
+    const gitProcesses = async (changed: number) => {
+      const files = Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`src/f${i}.ts`, `export const v${i} = 0;\n`]));
+      const r = await initialized(files);
+      await ctx(r);
+      for (let i = 0; i < changed; i++) r.write(`src/f${i}.ts`, `export const v${i} = 1;\n`);
+      const trace = join(r.dir, ".cairn", "git-trace.log");
+      process.env.GIT_TRACE = trace;
+      try {
+        const j = await ctx(r, "--no-advance");
+        expect(j.changes.filter((c) => c.detail.kind === "diff")).toHaveLength(changed);
+      } finally {
+        delete process.env.GIT_TRACE;
+      }
+      return readFileSync(trace, "utf8").split("\n").filter((l) => l.includes("trace: built-in: git ")).length;
+    };
+    expect(await gitProcesses(40)).toBe(await gitProcesses(4));
+  });
+
   it("works in a repo with no commits, and after the first commit lists it", async () => {
     const r = makeRepo({ "a.ts": "export function f() {}\n" }, { commit: false });
     await cli(r.dir, "init");

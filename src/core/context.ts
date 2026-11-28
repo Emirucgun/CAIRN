@@ -1,7 +1,7 @@
 // `cairn context` (SPEC §Algorithm 3): what changed since this agent last
 // looked, plus a repo map. Records (step 6) arrive in v0.3. The cursor is
 // advanced separately, by advanceCursor(), only after the output is delivered.
-import { commitsBetween, type CommitInfo, countCommits, diffTree, diffTreePatch, objectAt, objectExists } from "../git/index.js";
+import { commitsBetween, type CommitInfo, countCommits, diffTreePatches, diffTreeRaw, objectExists, type RawTreeChange } from "../git/index.js";
 import { checkIndexable, MAX_INDEXABLE_BYTES } from "./ignore.js";
 import { buildMap, type MapResult, snapshotListing } from "./map.js";
 import { type ResolvedAgent, readCursor, writeCursor } from "./sessions.js";
@@ -99,24 +99,18 @@ export async function buildContext(ws: Workspace, agent: ResolvedAgent): Promise
         ])
       : [[], 0];
 
-  const raw = since.tree === now.tree ? [] : await diffTree(ws.repo, since.tree, now.tree);
+  const raw = since.tree === now.tree ? [] : await diffTreeRaw(ws.repo, since.tree, now.tree);
   const sizes = new Map(listing.blobs.map((b) => [b.path, b]));
   const changes: ContextChange[] = [];
-  let detailed = 0;
+  const detailed: { change: ContextChange; raw: RawTreeChange }[] = [];
   for (const c of raw) {
     if (changes.length >= MAX_LISTED_FILES) break;
     const status = c.status === "R" || c.status === "C" ? "A" : c.status;
-    if (status === "D") {
-      changes.push({ status, path: c.path, detail: { kind: "deleted" } });
-      continue;
-    }
-    if (detailed >= MAX_DETAILED_FILES) {
-      changes.push({ status, path: c.path, detail: { kind: "listed" } });
-      continue;
-    }
-    detailed++;
-    changes.push({ status, path: c.path, detail: await describeChange(ws, since.tree, now.tree, c.path, status, sizes.get(c.path)) });
+    const change: ContextChange = { status, path: c.path, detail: { kind: status === "D" ? "deleted" : "listed" } };
+    changes.push(change);
+    if (status !== "D" && detailed.length < MAX_DETAILED_FILES) detailed.push({ change, raw: c });
   }
+  await describeChanges(ws, since.tree, now.tree, detailed, sizes);
 
   const map = await buildMap(ws, { path: ws.repo.root, depth: 1, from: listing });
   const touched: MapResult[] = [];
@@ -140,41 +134,62 @@ export async function buildContext(ws: Workspace, agent: ResolvedAgent): Promise
   };
 }
 
-async function describeChange(
+/**
+ * Fills in the detail of each change. Git is called a fixed number of times
+ * however many files changed: old hashes come from `diff-tree --raw`, content
+ * from the blob reader, and all patches from one `diff-tree -p`.
+ */
+async function describeChanges(
   ws: Workspace,
   fromTree: string,
   toTree: string,
-  path: string,
-  status: "A" | "M" | "T",
+  items: readonly { change: ContextChange; raw: RawTreeChange }[],
+  sizes: ReadonlyMap<string, { hash: string; size: number | null }>,
+): Promise<void> {
+  const diffable: { change: ContextChange; entry: { hash: string; size: number | null } }[] = [];
+  for (const { change, raw } of items) {
+    const detail = await checkSides(ws, change, raw, sizes.get(change.path));
+    if (detail) change.detail = detail;
+    else diffable.push({ change, entry: sizes.get(change.path) as { hash: string; size: number | null } });
+  }
+  const patches = await diffTreePatches(ws.repo, fromTree, toTree, diffable.map((d) => d.change.path));
+  for (const { change, entry } of diffable) {
+    const patch = patches.get(change.path) ?? "";
+    const body = patch.split("\n").filter((l) => l !== "");
+    const added = body.filter((l) => l.startsWith("+") && !l.startsWith("+++")).length;
+    const removed = body.filter((l) => l.startsWith("-") && !l.startsWith("---")).length;
+    if (body.length <= ws.config.context.max_diff_lines) {
+      change.detail = { kind: "diff", patch, added, removed };
+      continue;
+    }
+    const sk = await skeletonFor({ path: change.path, hash: entry.hash, size: entry.size }, ws.skeletonDeps);
+    change.detail = { kind: "skeleton", symbols: sk.status === "ok" ? (sk.entry.skeleton ?? []) : [], diffLines: body.length };
+  }
+}
+
+/** A detail that replaces the diff (listed, withheld), or null if the diff may be shown. */
+async function checkSides(
+  ws: Workspace,
+  change: ContextChange,
+  raw: RawTreeChange,
   entry: { hash: string; size: number | null } | undefined,
-): Promise<ChangeDetail> {
+): Promise<ChangeDetail | null> {
   if (!entry) return { kind: "listed" };
   if (entry.size !== null && entry.size > MAX_INDEXABLE_BYTES) return { kind: "withheld", reason: "too-large" };
 
   // A diff shows content, so both sides must pass the same checks as a read.
   const sides = [entry.hash];
-  if (status !== "A") {
-    const oldHash = await objectAt(ws.repo, fromTree, path);
-    if (oldHash) sides.push(oldHash);
-  }
+  if (change.status !== "A" && raw.oldHash) sides.push(raw.oldHash);
   for (const hash of sides) {
     const content = await ws.blobs.read(hash);
     const verdict = checkIndexable(content.length, content);
     if (!verdict.ok && verdict.reason === "secret") {
-      ws.warnings.push(`withheld the diff of ${path}: looks like it contains a secret (${verdict.pattern})`);
+      ws.warnings.push(`withheld the diff of ${change.path}: looks like it contains a secret (${verdict.pattern})`);
       return { kind: "withheld", reason: "secret" };
     }
     if (!verdict.ok) return { kind: "withheld", reason: verdict.reason };
   }
-
-  const patch = await diffTreePatch(ws.repo, fromTree, toTree, [path]);
-  const body = patch.split("\n").filter((l) => l !== "");
-  const added = body.filter((l) => l.startsWith("+") && !l.startsWith("+++")).length;
-  const removed = body.filter((l) => l.startsWith("-") && !l.startsWith("---")).length;
-  if (body.length <= ws.config.context.max_diff_lines) return { kind: "diff", patch, added, removed };
-
-  const sk = await skeletonFor({ path, hash: entry.hash, size: entry.size }, ws.skeletonDeps);
-  return { kind: "skeleton", symbols: sk.status === "ok" ? (sk.entry.skeleton ?? []) : [], diffLines: body.length };
+  return null;
 }
 
 /** SPEC §Algorithm 3 step 7: called only after the output has been delivered. */

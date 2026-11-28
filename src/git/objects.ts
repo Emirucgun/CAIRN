@@ -97,11 +97,72 @@ export async function diffTree(repo: Repo, from: string, to: string, opts: DiffT
   return parseNameStatus((await runGit(args, { cwd: repo.root })).stdout);
 }
 
+export interface RawTreeChange extends TreeChange {
+  /** Object hash before the change; null when the path was added. */
+  oldHash: string | null;
+  /** Object hash after the change; null when the path was deleted. */
+  newHash: string | null;
+}
+
+/**
+ * Like diffTree (without renames), plus both sides' object hashes, so callers
+ * don't spawn one git process per path to look them up.
+ */
+export async function diffTreeRaw(repo: Repo, from: string, to: string): Promise<RawTreeChange[]> {
+  const args = ["diff-tree", "-r", "-z", "--raw", "--no-renames", "--end-of-options", from, to];
+  const fields = (await runGit(args, { cwd: repo.root })).stdout.split("\0");
+  const changes: RawTreeChange[] = [];
+  const side = (h: string | undefined) => (h === undefined || /^0+$/.test(h) ? null : h);
+  for (let i = 0; i < fields.length; i++) {
+    const meta = fields[i];
+    if (!meta) continue;
+    // ":<old mode> <new mode> <old hash> <new hash> <status>", then the path.
+    const [, , oldHash, newHash, status] = meta.slice(1).split(" ");
+    const path = fields[++i];
+    if (!meta.startsWith(":") || !status || path === undefined) throw new Error("unexpected diff-tree --raw output");
+    changes.push({ status: status[0] as ChangeStatus, path, oldHash: side(oldHash), newHash: side(newHash) });
+  }
+  return changes;
+}
+
 /** Unified diff between two trees, optionally limited to some paths. */
 export async function diffTreePatch(repo: Repo, from: string, to: string, paths: readonly string[] = []): Promise<string> {
   const args = ["diff-tree", "-p", "--no-color", "--no-ext-diff", "--no-renames", "--end-of-options", from, to];
   if (paths.length) args.push("--", ...paths.map((p) => `:(literal)${p}`));
   return (await runGit(args, { cwd: repo.root })).stdout;
+}
+
+/**
+ * The patch of each path, from one `diff-tree -p` instead of one per path
+ * (a git process costs ~100 ms on Windows). Each value is exactly what
+ * diffTreePatch(…, [path]) returns; "" for a path with no difference.
+ */
+export async function diffTreePatches(repo: Repo, from: string, to: string, paths: readonly string[]): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  if (!paths.length) return out;
+  const wanted = new Set(paths);
+  // Inside a hunk every line starts with " ", "+", "-" or "\\", so only a
+  // file header can start with "diff --git ". A type change has two sections.
+  for (const section of (await diffTreePatch(repo, from, to, paths)).split(/^(?=diff --git )/m)) {
+    const path = headerPath(section);
+    if (path !== null && wanted.has(path)) out.set(path, (out.get(path) ?? "") + section);
+  }
+  // Headers git still quotes (control characters, quotes, backslashes; exec.ts sets
+  // core.quotePath=false for the rest): one call each.
+  for (const p of paths) if (!out.has(p)) out.set(p, await diffTreePatch(repo, from, to, [p]));
+  return out;
+}
+
+/** The path in "diff --git a/<p> b/<p>" (same path on both sides, no renames), or null if quoted. */
+function headerPath(section: string): string | null {
+  const prefix = "diff --git a/";
+  if (!section.startsWith(prefix)) return null;
+  const end = section.indexOf("\n");
+  const rest = section.slice(prefix.length, end === -1 ? undefined : end);
+  const n = (rest.length - 3) / 2;
+  if (!Number.isInteger(n) || n < 1 || rest.slice(n, n + 3) !== " b/") return null;
+  const path = rest.slice(0, n);
+  return path === rest.slice(n + 3) ? path : null;
 }
 
 /** Raw bytes of a blob. */

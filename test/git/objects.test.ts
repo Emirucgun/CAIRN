@@ -1,7 +1,11 @@
+import { symlinkSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   diffTree,
   diffTreePatch,
+  diffTreePatches,
+  diffTreeRaw,
   emptyTree,
   hashFiles,
   lsTree,
@@ -65,6 +69,56 @@ describe("objects", () => {
     const patch = await diffTreePatch(repo, before, after, ["a.ts"]);
     expect(patch).toContain("-one\n+two\n");
     expect(patch).not.toContain("b.ts");
+  });
+
+  it("lists both sides' hashes with --raw", async () => {
+    const r = makeRepo({ "a.ts": "one\n", "b.ts": "bee\n" });
+    const repo = await openRepo(r.dir);
+    const before = r.git("rev-parse", "HEAD^{tree}").trim();
+    const oldA = r.git("rev-parse", "HEAD:a.ts").trim();
+    const oldB = r.git("rev-parse", "HEAD:b.ts").trim();
+    r.write("a.ts", "two\n");
+    r.remove("b.ts");
+    r.write("new dir/c d.ts", "sea\n");
+    r.commit();
+    const after = r.git("rev-parse", "HEAD^{tree}").trim();
+    expect(await diffTreeRaw(repo, before, after)).toEqual([
+      { status: "M", path: "a.ts", oldHash: oldA, newHash: r.git("rev-parse", "HEAD:a.ts").trim() },
+      { status: "D", path: "b.ts", oldHash: oldB, newHash: null },
+      { status: "A", path: "new dir/c d.ts", oldHash: null, newHash: r.git("rev-parse", "HEAD:new dir/c d.ts").trim() },
+    ]);
+  });
+
+  it("splits one batched patch into exactly the per-path patches", async () => {
+    const odd = process.platform === "win32" ? [] : ['quo"te.ts', "back\\slash.ts", "tab\there.ts"];
+    const names = ["a.ts", "b b.ts", "a.ts b", "ünï.ts", "dir/a.ts", "x b/x.ts", ...odd];
+    const r = makeRepo(Object.fromEntries(names.map((n) => [n, `old ${n}\n`])));
+    const repo = await openRepo(r.dir);
+    const before = r.git("rev-parse", "HEAD^{tree}").trim();
+    for (const n of names) r.write(n, `new ${n}\n`);
+    r.write("added.ts", "fresh\n");
+    r.commit();
+    const after = r.git("rev-parse", "HEAD^{tree}").trim();
+    const paths = [...names, "added.ts", "unchanged.ts"];
+    const batch = await diffTreePatches(repo, before, after, paths);
+    expect([...batch.keys()].sort()).toEqual([...paths].sort());
+    for (const p of paths) expect(batch.get(p), p).toBe(await diffTreePatch(repo, before, after, [p]));
+    expect(batch.get("unchanged.ts")).toBe("");
+    expect(batch.get("a.ts")).toContain("-old a.ts\n+new a.ts\n");
+    expect(batch.get("a.ts")).not.toContain("b b.ts");
+  });
+
+  it.skipIf(process.platform === "win32")("keeps both sections of a type change", async () => {
+    const r = makeRepo({ "link": "target\n" });
+    const repo = await openRepo(r.dir);
+    const before = r.git("rev-parse", "HEAD^{tree}").trim();
+    r.remove("link");
+    symlinkSync("target", join(r.dir, "link"));
+    r.commit();
+    const after = r.git("rev-parse", "HEAD^{tree}").trim();
+    const batch = await diffTreePatches(repo, before, after, ["link"]);
+    expect(batch.get("link")).toBe(await diffTreePatch(repo, before, after, ["link"]));
+    expect(batch.get("link")?.match(/^diff --git /gm)).toHaveLength(2);
   });
 
   it("detects renames only when asked", async () => {
