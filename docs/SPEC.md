@@ -49,7 +49,7 @@ AI coding agents spend most of their tokens navigating, not coding: every new se
 - Records why code is the way it is, so agents read decisions instead of reverse-engineering them.
 - Belongs to the repo, not to a model: start in Claude Code, continue in OpenCode, lose nothing.
 
-**Differentiator:** existing tools (CodeGraph, codebase-memory-mcp, AiDex, tokensave) index code from the outside and rescan it. CAIRN is built on version control, so it uses git's content hashes for staleness-free caching, per-agent session cursors, and decision history that travels with `git push`.
+**Differentiator:** existing tools (CodeGraph, codebase-memory-mcp, AiDex, tokensave) index code from the outside and rescan it. CAIRN is built on version control, so it uses git's content hashes for staleness-free caching, per-agent session cursors, and decision history stored as git objects in the repo itself, shared through the same remote as the code.
 
 **One-line pitch:** the memory layer that lets every AI agent pick up your project where the last one left off.
 
@@ -73,11 +73,11 @@ Non-goals (do not build these):
 
 ## Architecture overview
 
-CAIRN is one TypeScript package with a shared core, two front doors (CLI and MCP server), and optional adapters and dashboard. Git stays untouched; CAIRN reads git objects and writes only to `.cairn/` and one notes ref.
+CAIRN is one TypeScript package with a shared core, two front doors (CLI and MCP server), and optional adapters and dashboard. Git stays untouched; CAIRN reads git objects and writes only to `.cairn/` and refs under `refs/cairn/`.
 
 &#91;embedded content: CAIRN architecture · 4 layers\]
 
-Agents reach CAIRN through the CLI, the MCP server or adapters; all three call the same core, which reads git objects and writes only to `.cairn/` and `refs/notes/cairn`. The dashed box is optional.
+Agents reach CAIRN through the CLI, the MCP server or adapters; all three call the same core, which reads git objects and writes only to `.cairn/` and refs under `refs/cairn/`. The dashed box is optional.
 
 ### Three layers of understanding
 
@@ -92,7 +92,7 @@ Agents reach CAIRN through the CLI, the MCP server or adapters; all three call t
 ```
 repo/
 ├── .git/
-│   └── refs/notes/cairn          # why-notes + lifecycle records (pushed with the repo)
+│   └── refs/cairn/records        # why-notes + lifecycle records, commit-independent (record schema 2)
 ├── .cairn/                       # gitignored, safe to delete
 │   ├── config.toml
 │   ├── cache/<2 hex>/<62 hex>.json   # skeleton + summary entries
@@ -198,6 +198,8 @@ Schema 1 entries are migrated on read by adding `files: null`.
 
 Schema 2 entries migrate to 3 unchanged (no summary entries existed before schema 3).
 
+Summaries stay local: the cache lives only in `.cairn/cache` and is never pushed or shared (decided 2026-11-28). Each clone builds its own summaries with its own key.
+
 ### Session cursor
 
 `.cairn/sessions/<agent-id>.json`, one per agent identity (`claude-code`, `opencode`, `codex`, `cursor`, `gemini`, or a user-chosen id).
@@ -217,17 +219,17 @@ Schema 2 entries migrate to 3 unchanged (no summary entries existed before schem
 
 ### Records (why-notes and lifecycle)
 
-Every piece of project memory is a record. Records are stored as JSON lines in git notes under `refs/notes/cairn`, attached to the commit they belong to; records with no commit yet (a plan, an in-progress session) are attached to `HEAD` and re-attached on the next commit.
+Every piece of project memory is a record. Records live in a commit-independent store, the ref `refs/cairn/records`, keyed by record id. A record is never attached to a commit; it refers to commits only through `links.commits`. Squash merges, rebase merges, `rebase` and `commit --amend` replace commits but never touch the store, so they never lose a record (decided 2026-11-28).
 
 ```json
 {
-  "schema": 1,
+  "schema": 2,
   "id": "rec_01JDXK3V…",
   "type": "decision",
   "title": "Refresh tokens proactively",
   "body": "Refresh 60s before expiry instead of on 401.",
   "intent": "Fix login loop when refresh token expires",
-  "prompt": "users get logged out every 5 minutes, fix it",
+  "prompt": null,
   "rejected": ["Longer token TTL – security concern"],
   "links": { "commits": ["9f2c…"], "paths": ["src/auth/"], "records": ["rec_01JDX…"] },
   "author": { "kind": "agent", "id": "claude-code", "model": "claude-opus-5-5" },
@@ -235,6 +237,11 @@ Every piece of project memory is a record. Records are stored as JSON lines in g
   "created": "2026-11-27T08:30:00Z"
 }
 ```
+
+- `prompt` is `null` unless the user opted in (see §Security): `cairn note --prompt "…"` for one record, or `[records] store_prompts = true` for adapters. Prompts are not stored by default (decided 2026-11-28).
+- `links.commits` holds full commit hashes. They are hints, not anchors: a linked commit may later be squashed away or never pushed. Readers show such a commit as "not on any branch" and keep the record. `cairn why <path>` matches records by `links.paths`, not by commits.
+- Fields that don't apply are `null` or `[]`, never omitted.
+- Records are immutable: a record is written once and never edited. A change of state (a task done, a decision reversed) is a new record that lists the old one in `links.records`.
 
 | `type` | Written by | Purpose |
 | --- | --- | --- |
@@ -245,7 +252,21 @@ Every piece of project memory is a record. Records are stored as JSON lines in g
 | `release` | `cairn release` | Version, date, linked decisions |
 | `asset` | `cairn promote` | Launch post, store text, tweet drafted from a release |
 
-IDs are ULIDs, so they sort by time. Notes merge with `git notes merge -s cat_sort_uniq` so two machines never conflict.
+IDs are `rec_` plus a ULID, so they sort by time.
+
+**Store layout** (record schema 2). `refs/cairn/records` points to a chain of commits that only CAIRN writes. Each commit's tree holds one file per record:
+
+```
+r/<last 2 chars of the ULID>/<id>.json    # one record, compact JSON + "\n"
+```
+
+- The last two ULID characters are random, so records spread over up to 1,024 small subtrees and a write rewrites only one of them. (The first characters are a timestamp and would put every record in one folder.)
+- Writes use plumbing only, through `src/git/`: `hash-object -w`, `mktree`, `commit-tree`, then `update-ref refs/cairn/records <new> <old>`, so two concurrent writers can't overwrite each other (the loser retries). The user's index, HEAD and branches are never touched.
+- Store commits use the fixed identity `cairn <cairn@invalid>`, so writing works without `user.name` set and never copies the user's email into history. Who wrote a record is in its `author` field.
+- **Merging** two stores (another machine's, after a fetch) makes a merge commit whose tree is the union of both trees by path. The same id on both sides is the same immutable record, so the union never conflicts. If the bytes differ anyway, the lexically smaller blob hash wins and `cairn doctor` reports it.
+- Sharing the store with a remote: see §Open questions (v0.3 Q1). Plain `git push` does not push refs outside `refs/heads/` and `refs/tags/`.
+
+Record schema 1 (JSON lines in `refs/notes/cairn`) was specified but never written by any release. Readers treat a schema-1 record as schema 2, and the store never contains one.
 
 ## Core algorithms
 
@@ -264,7 +285,7 @@ GIT_INDEX_FILE=.cairn/tmp-index git write-tree       # → snapshot tree hash
 - Then apply `.cairnignore` by removing matching paths from the tmp index before `write-tree`.
 - In practice `read-tree --reset HEAD` is used: same resulting index, but it keeps cached stat info for unchanged files so `add -A` only rehashes what changed. (`-m` would too, but refuses with "not uptodate" when a scratch-index entry differs from both HEAD and the work tree.) Name-based built-in denies are passed to `add` as exclude pathspecs so untracked secrets are never hashed into `.git/objects`; tracked denied files are removed from the tmp index like `.cairnignore` matches.
 - CAIRN's own lock is `.cairn/snapshot.lock` (git itself uses `tmp-index.lock` while writing the tmp index).
-- Must never modify `.git/index`, `HEAD`, or any ref other than `refs/notes/cairn`.
+- Must never modify `.git/index`, `HEAD`, or any ref outside `refs/cairn/`.
 - Target: under 300 ms on a 10,000-file repo after the first run (git's stat cache does the work).
 
 ### 2. Build skeletons and summaries bottom-up
@@ -370,7 +391,7 @@ The CLI and MCP server call the same core functions; every MCP tool has a CLI eq
 | `cairn read <path>[#symbol]` | One symbol's source by line range, or the whole file | v0.1 |
 | `cairn summarize [path]` | Build or refresh summaries for a path; shows files, estimated tokens and cost first, and asks to confirm | v0.2 |
 | `cairn stats [--since 7d]` | Tokens served vs. estimated full-read tokens | v0.2 |
-| `cairn note "<intent>" [--decision …] [--rejected …]` | Attach a decision record to HEAD | v0.3 |
+| `cairn note "<intent>" [--decision …] [--rejected …] [--prompt …]` | Write a decision record, linked to HEAD | v0.3 |
 | `cairn why <path>` | Decision history for a path, newest first | v0.3 |
 | `cairn sync` | Update managed sections in agent instruction files | v0.3 |
 | `cairn install <agent>` / `uninstall` | Set up MCP config, hooks and instructions for one agent | v0.3 |
@@ -427,7 +448,7 @@ max_diff_lines = 150
 "gpt" = 1.0
 
 [records]
-store_prompts = true           # false drops prompts from records (refs/notes/cairn is pushed with the repo)
+store_prompts = false          # true lets adapters store the user's prompt in records, which are shared when pushed
 ```
 
 ### Summarizer: bring your own key
@@ -491,7 +512,8 @@ Nothing leaves the machine unless the user configures a summarizer with their ow
 - Never index or summarize anything git ignores, anything in `.cairnignore`, or built-in denies: `.env*`, `*.pem`, `*.key`, `*.p12`, `secrets.*`, the SSH key files `id_rsa`, `id_dsa`, `id_ecdsa` and `id_ed25519` (each also with `.pub` and `-cert.pub` suffixes), files over 1 MB, and binaries. Name-based denies match at any depth.
 - Content beats file names: any file whose content contains a private key header (`-----BEGIN … PRIVATE KEY-----`, including OpenSSH, RSA, EC, DSA, encrypted and PGP private key blocks) is never skeletoned, cached or summarized, whatever it is called. This scan runs before skeleton extraction from v0.1 on.
 - Before any summarizer call, also scan content for other common secret patterns (API keys, connection strings). On a hit, skip the file and log a warning without the matched text.
-- Records may contain prompts. `cairn note --no-prompt` and the config flag `records.store_prompts = false` drop them. Warn the user once that `refs/notes/cairn` is pushed with the repo.
+- Records never contain prompts unless the user opts in: `cairn note --prompt "…"` for one record, or `records.store_prompts = true` to let adapters capture them. Opting in prints a one-time warning that records are shared when pushed.
+- Record text (title, body, intent, rejected, prompt) is scanned for secrets before it is written; a hit refuses the write and names the field and pattern, never the text. Records are git objects, so one that was pushed can't be taken back.
 - The MCP server is read-only except `cairn_note` and `cairn_handoff`, which only write records.
 - The dashboard binds to `127.0.0.1` only.
 
@@ -503,9 +525,10 @@ Nothing leaves the machine unless the user configures a summarizer with their ow
 | Cache entry corrupt or wrong schema | Delete and rebuild that entry; `cairn doctor` reports it |
 | Not a git repo, or git older than 2.38 | Clear error with the fix |
 | Repo with no commits | Snapshot from an empty tree |
-| Detached HEAD, rebase in progress, shallow clone | Works from the snapshot tree; records attach to HEAD |
+| Detached HEAD, rebase in progress, shallow clone | Works from the snapshot tree; records are independent of HEAD and still readable |
 | Summary contradicts the code | Every summary is labelled as a summary with its source hash; agents are told to verify with `cairn_read_symbol` before editing |
-| Notes conflict after pull | Merge with `cat_sort_uniq`; duplicates removed by record id |
+| Records diverge between machines | `cairn records pull` merges by record id (union of both sides); never conflicts |
+| Squash, rebase or amend replaces linked commits | Records survive (they are not attached to commits); `cairn why` still finds them by `links.paths` and marks commits no longer on any branch |
 
 ## Testing and benchmark
 
@@ -516,7 +539,7 @@ Every core function is tested against real temporary git repos, and the token-sa
 - `test/fixtures/` builds repos from small scripts: TS app, Python package, Flutter/Dart app, Swift package, and a monorepo with 2,000 generated files.
 - Unit tests for the cache key, snapshot, skeleton extraction per language, diff-to-context, and pack budgeting.
 - Property test: for random edits, a cache lookup never returns an entry whose hash differs from the current content.
-- Safety test: after every command, `.git/index`, `HEAD` and all refs except `refs/notes/cairn` are byte-identical.
+- Safety test: after every command, `.git/index`, `HEAD` and all refs outside `refs/cairn/` are byte-identical.
 - MCP tests: start the server, call each tool over stdio, and snapshot the output.
 - Summarizer tests use a fake provider that returns deterministic text.
 
@@ -556,7 +579,7 @@ Six milestones, each shippable on its own; a milestone is done only when every b
 
 ### v0.3 — Multi-agent
 
-- [ ] Records in `refs/notes/cairn`, with `cairn note` and `cairn why`
+- [ ] Records in the commit-independent store `refs/cairn/records`, with `cairn note` and `cairn why`; records survive squash and rebase merges
 - [ ] MCP server with all v0.3 tools and the savings footer
 - [ ] `cairn sync` with managed instruction blocks
 - [ ] Adapters: Claude Code and OpenCode with hooks; Codex, Cursor and Gemini CLI with MCP and instructions; generic post-commit fallback
@@ -600,7 +623,13 @@ Decide these before the milestone that needs them; Claude Code adds new ones her
 - [x] v0.2 Q5: folder summary entries carry their children's summary text (cache schema 3), so `map` reads one entry per folder? (before v0.2) — **Yes: cache schema 3** (decided 2026-11-27)
 - [x] v0.2 Q6: built-in price table for current Anthropic models only (dated), other providers via `price_*` settings? (before v0.2) — **Yes** (decided 2026-11-27)
 - [x] v0.2 Q7: refuse a run whose planned calls exceed `max_calls_per_run`, rather than summarizing part of a tree? (before v0.2) — **Yes** (decided 2026-11-27)
-- [ ] Should summaries be shareable (pushed in a ref) so a team builds the cache once, or stay local? (before v0.3)
-- [ ] Should prompts be stored in records by default, given they are pushed with the repo? (before v0.3)
-- [ ] Records live in git notes attached to commits, but squash and rebase merges replace branch commits with new ones, which orphans the notes on them (GitHub's squash-merge is the common case). How should records survive? Options to weigh: re-attach notes on rewrite (`notes.rewriteRef` covers local `git rebase`/`commit --amend`, but not merges done on GitHub); attach records to a stable anchor instead of branch commits (e.g. the merge base, or a dedicated `refs/notes/cairn` commit-independent store keyed by record id and linked to commits only by `links.commits`); or a `cairn notes repair` that finds orphaned records after a pull and re-attaches them by matching patch-ids or `links.paths`. (before v0.3)
+- [x] Should summaries be shareable (pushed in a ref) so a team builds the cache once, or stay local? (before v0.3) — **Stay local in `.cairn/cache`, never pushed** (decided 2026-11-28)
+- [x] Should prompts be stored in records by default, given they are shared with the repo? (before v0.3) — **No: opt-in only** (`cairn note --prompt`, or `records.store_prompts = true`); `prompt` is `null` otherwise. Record schema 2 (decided 2026-11-28)
+- [x] Records live in git notes attached to commits, but squash and rebase merges replace branch commits with new ones, which orphans the notes on them (GitHub's squash-merge is the common case). How should records survive? (before v0.3) — **A commit-independent store, `refs/cairn/records`, keyed by record id; commits are referenced only through `links.commits`**, so squash and rebase merges never lose a record. Record schema 2; see §Records (decided 2026-11-28)
+- [ ] v0.3 Q1: how is `refs/cairn/records` shared? Plain `git push` and `git fetch` skip refs outside `refs/heads/` and `refs/tags/`, and adding a `remote.<name>.push` refspec would change what a bare `git push` does. Proposal: explicit `cairn records push [remote]` and `cairn records pull [remote]` (fetch into `refs/cairn/remotes/<remote>/records`, then union-merge), no change to the user's git config, and a one-line hint in `context` and `doctor` when local records aren't on the remote yet. (before v0.3, see docs/plans/v0.3.md)
+- [ ] v0.3 Q2: which commits does `cairn note` link? Proposal: HEAD at write time by default (none in a repo with no commits), `--commit <rev>` (repeatable) to choose, `--no-commit` for none. (before v0.3)
+- [ ] v0.3 Q3: add `@modelcontextprotocol/sdk` (already named in §Tech stack) for `cairn mcp`? Proposal: yes. (before v0.3)
+- [ ] v0.3 Q4: ULIDs from a small in-house function (`crypto.randomBytes`, monotonic within a millisecond) rather than a `ulid` dependency? Proposal: yes. (before v0.3)
+- [ ] v0.3 Q5: the end-to-end test can't drive real Claude Code and OpenCode in CI. Proposal: the test runs the hook commands `cairn install` registers, with each agent's documented hook input, plus the MCP tools over stdio; a manual run with the real agents is in the acceptance checklist. (before v0.3)
+- [ ] v0.3 Q6: `src/git/notes.ts` (`refs/notes/cairn`) has no user once records move to `refs/cairn/records`. Delete it in v0.3? Proposal: yes. (before v0.3)
 - [ ] Pricing or sponsorship model, if any, after the first public release
